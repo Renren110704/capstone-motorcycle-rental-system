@@ -6,6 +6,7 @@ import express from "express";
 import cors from "cors";
 import path from "path";
 import helmet from "helmet";
+import jwt from "jsonwebtoken";
 import { fileURLToPath } from "url";
 import { connectDB } from "./config/db.js";
 import userRouter from "./routes/userRoutes.js";
@@ -28,6 +29,11 @@ import notificationRoutes from "./routes/notificationRoutes.js";
 import http from "http";
 import { Server } from "socket.io";
 
+// Never run on a missing or fallback login secret
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET is not set");
+}
+
 const app = express();
 const PORT = process.env.PORT || 5001;
 
@@ -37,14 +43,11 @@ const sanitizeAllowedOriginEntry = (value) =>
     .replace(/^['\"]+|['\"]+$/g, "")
     .replace(/\/+$/, "");
 
-const defaultAllowedOrigins = [
-  "http://localhost:3000",
-  "http://localhost:3001",
-  "https://anaias-motorcycle-rental.onrender.com",
-  "https://motorcycle-rental-system-04-11-26-d-nu.vercel.app",
-  "https://*.vercel.app",
-  "https://*.onrender.com",
-];
+// Production origins come from FRONTEND_URL (comma-separated, exact URLs).
+const defaultAllowedOrigins =
+  process.env.NODE_ENV === "production"
+    ? []
+    : ["http://localhost:3000", "http://localhost:3001"];
 
 const configuredAllowedOrigins = (process.env.FRONTEND_URL || "")
   .split(",")
@@ -63,7 +66,6 @@ const rawAllowedOrigins = Array.from(
     ...defaultAllowedOrigins,
   ]),
 );
-const isDev = process.env.NODE_ENV !== "production";
 
 const normalizeOrigin = (value) => {
   if (!value) return "";
@@ -79,30 +81,9 @@ const exactAllowedOrigins = rawAllowedOrigins
   .filter((origin) => !origin.includes("*"))
   .map(normalizeOrigin);
 
-const wildcardAllowedHosts = rawAllowedOrigins
-  .filter((origin) => origin.includes("*"))
-  .map((origin) => origin.trim().toLowerCase())
-  .map((origin) => origin.replace(/^https?:\/\//, ""))
-  .map((origin) => origin.replace(/^\*\./, ""))
-  .map((origin) => origin.replace(/\/$/, ""))
-  .filter(Boolean);
-
-const isOriginAllowed = (origin) => {
-  if (!origin || rawAllowedOrigins.length === 0) return true;
-
-  const normalizedOrigin = normalizeOrigin(origin);
-  if (exactAllowedOrigins.includes(normalizedOrigin)) return true;
-
-  try {
-    const hostname = new URL(origin).hostname.toLowerCase();
-    return wildcardAllowedHosts.some(
-      (allowedHost) =>
-        hostname === allowedHost || hostname.endsWith(`.${allowedHost}`),
-    );
-  } catch {
-    return false;
-  }
-};
+// Requests without an Origin header (mobile apps, health checks) are allowed.
+const isOriginAllowed = (origin) =>
+  !origin || exactAllowedOrigins.includes(normalizeOrigin(origin));
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -111,24 +92,16 @@ connectDB();
 startMaintenanceScheduler();
 
 // MIDDLEWARES
-const corsOptions = isDev
-  ? { origin: true, credentials: true }
-  : {
-      origin(origin, callback) {
-        if (isOriginAllowed(origin)) {
-          callback(null, true);
-          return;
-        }
-        callback(
-          new Error(
-            `Not allowed by CORS: ${origin || "unknown-origin"}. Allowed: ${
-              rawAllowedOrigins.join(", ") || "(none)"
-            }`,
-          ),
-        );
-      },
-      credentials: true,
-    };
+const corsOptions = {
+  origin(origin, callback) {
+    if (isOriginAllowed(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(new Error("Not allowed by CORS"));
+  },
+  credentials: true,
+};
 
 app.use(cors(corsOptions));
 app.use(
@@ -199,55 +172,90 @@ const io = new Server(server, { cors: corsOptions });
 let currentAdminStatus = "Active";
 const chatSessions = {}; // Memory storage for chats
 
+const verifyToken = (token, secret) => {
+  try {
+    return token && secret ? jwt.verify(token, secret) : null;
+  } catch {
+    return null;
+  }
+};
+
+// Identify each socket from its token. The client never chooses another
+// user's chat ID; guests use a random ID that only their browser knows.
+io.use((socket, next) => {
+  const { token, guestId } = socket.handshake.auth || {};
+  const admin = verifyToken(
+    token,
+    process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET,
+  );
+
+  if (admin?.role === "admin") {
+    socket.data.isAdmin = true;
+  } else {
+    const user = verifyToken(token, process.env.JWT_SECRET);
+    if (user?.id) {
+      socket.data.chatId = String(user.id);
+    } else if (/^guest_[0-9a-f-]{36}$/.test(guestId || "")) {
+      socket.data.chatId = guestId;
+    }
+  }
+  next();
+});
+
 io.on("connection", (socket) => {
-  // console.log(`🟢 Socket connected: ${socket.id}`);
+  const { isAdmin, chatId } = socket.data;
 
   socket.emit("admin_status_update", currentAdminStatus);
-
-  // --- Admin Events ---
-  socket.on("set_admin_status", (status) => {
-    currentAdminStatus = status;
-    io.emit("admin_status_update", status);
+  socket.on("get_admin_status", () => {
+    socket.emit("sync_admin_status", currentAdminStatus);
   });
 
-  socket.on("get_admin_chats", () => {
-    socket.emit("sync_admin_chats", chatSessions);
-  });
+  if (isAdmin) {
+    socket.join("admins");
 
-  socket.on("send_admin_message", (msg) => {
-    if (chatSessions[msg.chatId]) {
-      chatSessions[msg.chatId].messages.push(msg);
-    }
-    socket.broadcast.emit("receive_message", msg);
-  });
+    socket.on("set_admin_status", (status) => {
+      if (!["Active", "Away", "Busy"].includes(status)) return;
+      currentAdminStatus = status;
+      io.emit("admin_status_update", status);
+    });
 
-  // --- User Events ---
-  socket.on("get_user_history", (chatId) => {
-    if (chatSessions[chatId]) {
-      socket.emit("sync_user_history", chatSessions[chatId].messages);
-    }
-  });
+    socket.on("get_admin_chats", () => {
+      socket.emit("sync_admin_chats", chatSessions);
+    });
+
+    socket.on("send_admin_message", (msg) => {
+      const session = chatSessions[msg?.chatId];
+      if (!session) return;
+      const message = { ...msg, sender: "admin" };
+      session.messages.push(message);
+      io.to(`chat:${msg.chatId}`).emit("receive_message", message);
+      socket.to("admins").emit("receive_message", message);
+    });
+
+    socket.on("update_message_status", (data) => {
+      for (const [id, session] of Object.entries(chatSessions)) {
+        const message = session.messages.find((m) => m.id === data?.messageId);
+        if (!message) continue;
+        message.status = data.status;
+        io.to(`chat:${id}`).to("admins").emit("message_status_update", data);
+      }
+    });
+    return;
+  }
+
+  if (!chatId) return;
+  socket.join(`chat:${chatId}`);
+  if (chatSessions[chatId]) {
+    socket.emit("sync_user_history", chatSessions[chatId].messages);
+  }
 
   socket.on("send_message", (msg) => {
-    // console.log("📨 Server received message from user:", msg.text); // Debug log
-    if (!chatSessions[msg.chatId]) {
-      chatSessions[msg.chatId] = { name: msg.name, messages: [] };
-    }
-    chatSessions[msg.chatId].messages.push(msg);
-
-    socket.broadcast.emit("receive_user_message", msg);
-  });
-
-  socket.on("update_message_status", (data) => {
-    Object.values(chatSessions).forEach((session) => {
-      const msg = session.messages.find((m) => m.id === data.messageId);
-      if (msg) msg.status = data.status;
-    });
-    io.emit("message_status_update", data);
-  });
-
-  socket.on("disconnect", () => {
-    // console.log(`🔴 Socket disconnected: ${socket.id}`);
+    const text = String(msg?.text || "").trim().slice(0, 2000);
+    if (!text) return;
+    const message = { ...msg, text, chatId, sender: "user" };
+    chatSessions[chatId] ??= { name: msg.name, messages: [] };
+    chatSessions[chatId].messages.push(message);
+    io.to("admins").emit("receive_user_message", message);
   });
 });
 

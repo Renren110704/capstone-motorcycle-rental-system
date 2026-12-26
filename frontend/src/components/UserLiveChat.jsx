@@ -7,14 +7,15 @@ import API_BASE_URL from "../apiBase";
 const themeRed = "#b50002";
 
 // Helper to keep the chat alive after a page refresh
-// const getPersistentChatId = () => {
-//   let id = localStorage.getItem("anaia_chat_id");
-//   if (!id) {
-//     id = "user_" + Date.now() + "_" + Math.random().toString(36).substr(2, 9);
-//     localStorage.setItem("anaia_chat_id", id);
-//   }
-//   return id;
-// };
+// Random, hard-to-guess ID so a guest keeps the same chat after a refresh
+const getGuestId = () => {
+  let id = localStorage.getItem("anaia_chat_id");
+  if (!/^guest_[0-9a-f-]{36}$/.test(id || "")) {
+    id = `guest_${crypto.randomUUID()}`;
+    localStorage.setItem("anaia_chat_id", id);
+  }
+  return id;
+};
 
 export default function UserLiveChat() {
   const [isOpen, setIsOpen] = useState(false);
@@ -32,9 +33,8 @@ export default function UserLiveChat() {
   const messagesEndRef = useRef(null);
   const socketRef = useRef(null);
 
-  // Derive chatId: Use userId if logged in, otherwise fallback to local storage
-  const chatId =
-    userId || localStorage.getItem("anaia_chat_id") || `guest_${Date.now()}`;
+  // The server decides the real chat ID from the token or guest ID
+  const chatId = userId || getGuestId();
 
   useEffect(() => {
     const fetchUser = async () => {
@@ -58,13 +58,10 @@ export default function UserLiveChat() {
   }, []);
 
   useEffect(() => {
-    const socket = io(API_BASE_URL);
+    const socket = io(API_BASE_URL, {
+      auth: { token: localStorage.getItem("token"), guestId: getGuestId() },
+    });
     socketRef.current = socket;
-
-    // Only fetch history if we have an ID
-    if (chatId) {
-      socket.emit("get_user_history", chatId);
-    }
 
     // Get the admin's current status as soon as we connect, then stay
     // subscribed to live changes so it updates without a refresh.
@@ -83,10 +80,18 @@ export default function UserLiveChat() {
       if (history && history.length > 0) setHasSentFirstMessage(true);
     });
 
-    // ... keep other socket listeners (receive_message, etc.) ...
+    socket.on("receive_message", (msg) => {
+      setMessages((prev) => [...prev, msg]);
+    });
+
+    socket.on("message_status_update", ({ messageId, status }) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, status } : m)),
+      );
+    });
 
     return () => socket.disconnect();
-  }, [chatId]); // Re-run when chatId changes (e.g., after login)
+  }, [userId]); // Reconnect after the logged-in user loads
 
   const handleSend = () => {
     if (!input.trim() || !socketRef.current) return;

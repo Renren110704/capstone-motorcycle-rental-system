@@ -280,7 +280,9 @@ const Sidebar = ({
 
   // Sync Live Chat Unread counts via Socket
   useEffect(() => {
-    const socket = io(API_BASE_URL);
+    const socket = io(API_BASE_URL, {
+      auth: { token: localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) },
+    });
     chatSocketRef.current = socket;
 
     socket.emit("get_admin_chats");

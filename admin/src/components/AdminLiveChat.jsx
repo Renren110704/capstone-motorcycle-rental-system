@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef } from "react";
 import io from "socket.io-client";
 import { Send, User, MessageCircle } from "lucide-react";
 import API_BASE_URL from "../apiBase";
+import { ADMIN_TOKEN_STORAGE_KEY } from "../constants/adminAuth";
 
 export default function AdminLiveChat() {
   const [adminStatus, setAdminStatus] = useState(
@@ -21,7 +22,9 @@ export default function AdminLiveChat() {
   }, [currentChatId]);
 
   useEffect(() => {
-    const socket = io(API_BASE_URL);
+    const socket = io(API_BASE_URL, {
+      auth: { token: localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) },
+    });
     socketRef.current = socket;
 
     // Ask the server for the current status instead of pushing our stale

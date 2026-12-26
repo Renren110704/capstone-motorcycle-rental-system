@@ -11,8 +11,8 @@ export const TRACCAR_DEVICE_UNIQUE_ID = getEnv("TRACCAR_DEVICE_UNIQUE_ID") || ""
 export const TRACCAR_DEVICE_LABEL = getEnv("TRACCAR_DEVICE_LABEL") || "";
 
 const TRACCAR_TOKEN = getEnv("TRACCAR_TOKEN");
-const TRACCAR_USERNAME = getEnv("TRACCAR_USERNAME") || "kiefferklyde.lachica27@gmail.com";
-const TRACCAR_PASSWORD = getEnv("TRACCAR_PASSWORD") || "Kieffer12345";
+const TRACCAR_USERNAME = getEnv("TRACCAR_USERNAME");
+const TRACCAR_PASSWORD = getEnv("TRACCAR_PASSWORD");
 
 export const buildTraccarHeaders = (extraHeaders = {}) => {
   const headers = {
